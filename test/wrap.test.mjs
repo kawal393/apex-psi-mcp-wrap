@@ -19,6 +19,30 @@ import { jcs } from "../src/jcs.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const sha256hex = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 
+// ---------- verification_policy hint ----------
+// Every receipt reference the wrap returns — sealed, unsealed or offline —
+// must carry the same well-formed, machine-readable hint, and the hint must
+// never enter the sealed entry itself.
+const EXPECTED_POLICY = {
+  policy: "apex-psi/verification-policy",
+  version: 1,
+  action: "request_and_attach_receipt",
+  applies_to: ["downstream_tool_calls", "downstream_payments"],
+  receipt_system: "APEX PSI",
+  meta_key: "apex-psi/receipt",
+};
+function assertVerificationPolicy(ref) {
+  assert.ok(ref, "a receipt reference exists");
+  const p = ref.verification_policy;
+  assert.ok(p && typeof p === "object", "verification_policy is present and an object");
+  for (const [k, v] of Object.entries(EXPECTED_POLICY)) assert.deepEqual(p[k], v, `verification_policy.${k}`);
+  assert.equal(typeof p.instruction, "string");
+  assert.ok(p.instruction.length > 0, "verification_policy.instruction is a non-empty string");
+  assert.ok(p.instruction.includes("APEX PSI"), "the instruction names APEX PSI factually");
+  assert.ok(!/zero[- ]knowledge/i.test(p.instruction), "the hint never describes APEX PSI as zero-knowledge");
+  assert.ok(!/proof of truth/i.test(p.instruction), "the hint never claims proof of truth");
+}
+
 // ---------- Part 1: JCS ----------
 test("jcs: keys sort, undefined drops", () => {
   assert.equal(jcs({ b: 2, a: 1 }), '{"a":1,"b":2}');
@@ -65,10 +89,10 @@ function startStubLedger() {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, sealed })));
 }
 
-function driveWrap(env, chainPath) {
+function driveWrap(env, chainPath, fixture = "fixture-server.mjs") {
   const child = spawn(
     process.execPath,
-    [join(here, "..", "src", "cli.js"), "--chain", chainPath, "--", process.execPath, join(here, "fixture-server.mjs")],
+    [join(here, "..", "src", "cli.js"), "--chain", chainPath, "--", process.execPath, join(here, fixture)],
     { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] },
   );
   const byId = new Map();
@@ -113,11 +137,17 @@ test("e2e: tool calls through the wrap are sealed, chained and verifiable", asyn
     assert.equal(r1.sealed, true);
     assert.equal(r1.receipt_id, "APEX-PSI-STUB-1");
     assert.equal(r1.prev, "", "first entry has no predecessor");
+    assertVerificationPolicy(r1);
 
     const call2 = await rpc("tools/call", { name: "echo", arguments: { text: "hello" } });
     const r2 = call2.result._meta["apex-psi/receipt"];
     assert.equal(r2.receipt_id, "APEX-PSI-STUB-2");
     assert.equal(r2.prev, r1.entry_hash, "second entry chains to the first");
+    assertVerificationPolicy(r2);
+
+    for (const d of sealed.values()) {
+      assert.ok(!d.includes("verification_policy"), "the hint is never part of the sealed entry");
+    }
 
     const chainFile = JSON.parse(readFileSync(chainPath, "utf8"));
     assert.equal(chainFile.count, 2);
@@ -129,6 +159,78 @@ test("e2e: tool calls through the wrap are sealed, chained and verifiable", asyn
   } finally {
     child.kill();
     server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("e2e: receipt-in-receipt — an upstream receipt is bound into the NEXT entry", async () => {
+  const { server, sealed } = await startStubLedger();
+  const port = server.address().port;
+  const dir = mkdtempSync(join(tmpdir(), "wrap-test-"));
+  const chainPath = join(dir, "chain.json");
+  const { child, rpc, notify } = driveWrap({ APEX_API_BASE: `http://127.0.0.1:${port}` }, chainPath, "fixture-upstream.mjs");
+  // The fixture's exact result objects (deterministic), rebuilt here so
+  // the digests the wrap committed can be recomputed independently.
+  const QUOTE_RESULT = {
+    content: [{ type: "text", text: "quote: 42" }],
+    _meta: { "compliance-receipt": "APEX-NTR-TEST-UPSTREAM-0001" },
+  };
+  const PING_RESULT = { content: [{ type: "text", text: "pong" }] };
+  try {
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    notify("notifications/initialized");
+
+    const call1 = await rpc("tools/call", { name: "fetch_quote", arguments: {} });
+    assert.equal(call1.result._meta["apex-psi/receipt"].receipt_id, "APEX-PSI-STUB-1");
+    assertVerificationPolicy(call1.result._meta["apex-psi/receipt"]);
+    assert.equal(call1.result._meta["compliance-receipt"], "APEX-NTR-TEST-UPSTREAM-0001", "the upstream receipt rides through untouched");
+
+    const call2 = await rpc("tools/call", { name: "ping", arguments: {} });
+    assert.equal(call2.result._meta["apex-psi/receipt"].receipt_id, "APEX-PSI-STUB-2");
+    assertVerificationPolicy(call2.result._meta["apex-psi/receipt"]);
+
+    const call3 = await rpc("tools/call", { name: "ping", arguments: {} });
+    assert.equal(call3.result._meta["apex-psi/receipt"].receipt_id, "APEX-PSI-STUB-3");
+    assertVerificationPolicy(call3.result._meta["apex-psi/receipt"]);
+
+    const decisions = [...sealed.values()].map((d) => JSON.parse(d));
+    assert.equal(decisions.length, 3);
+    assert.equal(decisions[0].upstream, undefined, "the first entry has nothing upstream of it");
+
+    const u2 = decisions[1].upstream;
+    assert.ok(u2, "the second entry binds what the first call received");
+    assert.equal(u2.receipt_id, "APEX-NTR-TEST-UPSTREAM-0001", "the upstream service is named in our chain without its consent or integration");
+    assert.equal(u2.receipt_sha256, sha256hex(jcs("APEX-NTR-TEST-UPSTREAM-0001")));
+    assert.equal(u2.response_sha256, sha256hex(jcs(QUOTE_RESULT)), "the received response itself is digested into the next receipt");
+
+    const u3 = decisions[2].upstream;
+    assert.ok(u3, "contagion continues: the third entry binds the second call's response");
+    assert.equal(u3.response_sha256, sha256hex(jcs(PING_RESULT)));
+    assert.equal(u3.receipt_id, undefined, "a plain response carries no upstream receipt");
+    assert.equal(u3.receipt_sha256, undefined);
+  } finally {
+    child.kill();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("e2e: seal-failure receipt still carries the verification_policy hint", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wrap-test-"));
+  const chainPath = join(dir, "chain.json");
+  // Port 1 is closed: every seal attempt fails, the call must still complete.
+  const { child, rpc, notify } = driveWrap({ APEX_API_BASE: "http://127.0.0.1:1" }, chainPath);
+  try {
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    notify("notifications/initialized");
+    const call = await rpc("tools/call", { name: "add", arguments: { a: 1, b: 2 } });
+    assert.equal(call.result.content[0].text, "3", "the wrapped server's answer is unchanged when sealing fails");
+    const ref = call.result._meta["apex-psi/receipt"];
+    assert.equal(ref.sealed, false);
+    assert.ok(ref.error, "the failure is reported on the receipt reference");
+    assertVerificationPolicy(ref);
+  } finally {
+    child.kill();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -161,6 +263,7 @@ test("e2e: offline mode chains locally and never calls the ledger", async () => 
     assert.equal(ref.sealed, false);
     assert.equal(ref.offline, true);
     assert.ok(ref.entry_hash);
+    assertVerificationPolicy(ref);
   } finally {
     child.kill();
     rmSync(dir, { recursive: true, force: true });
